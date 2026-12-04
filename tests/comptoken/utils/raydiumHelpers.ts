@@ -1,23 +1,18 @@
 import { default as anchor, BorshCoder, type Idl as AnchorIdl } from "@anchor-lang/core";
 import { addresses, type ComptokenProgram } from "@compto/comptoken.js";
 import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@solana/spl-token";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { expect } from "chai";
 import fs from "fs";
 import type { AddedAccount } from "solana-bankrun";
 const { BN } = anchor;
 const { getUnstakedMintAddress } = addresses;
 
-import {
-    baseProgram,
-    createMintAddedAccount,
-    createTokenAccountAddedAccount,
-    USDC_DECIMALS,
-} from "./accountPreinitHelpers.ts";
+import { baseProgram, createTokenAccountAddedAccount, USDC_DECIMALS } from "./accountPreinitHelpers.ts";
 
-// Helpers for standing up the COMP/USDC pool of our raydium cp-swap fork (loaded via [[test.genesis]] in Anchor.toml)
-// directly as bankrun accounts, so that add_liquidity's swap and deposit CPIs run against real raydium code with
-// fully controlled reserves and oracle history.
+// Helpers for standing up the COMP/USDC pool of our raydium cp-swap fork (loaded by prepareTest) directly as bankrun
+// accounts, so that add_liquidity's deposit CPI runs against real raydium code with fully controlled reserves and
+// oracle history.
 
 const projectRoot = `${import.meta.dirname}/../../..`;
 export const raydiumIdl = JSON.parse(fs.readFileSync(`${projectRoot}/idls/raydium_cp_swap.json`, "utf8")) as AnchorIdl;
@@ -25,34 +20,30 @@ export const raydiumCoder = new BorshCoder(raydiumIdl);
 export const RAYDIUM_CP_SWAP_PROGRAM_ID = new PublicKey(raydiumIdl.address);
 
 const Q32 = 1n << 32n;
-const OBSERVATION_NUM = 100;
-const LP_MINT_DECIMALS = 9;
+const SECONDS_PER_DAY = 86_400;
+const TWAP_WINDOW_SECONDS = raydiumConstantNumber("TWAP_WINDOW_SECONDS");
+const TWAP_WINDOWS = raydiumConstantNumber("TWAP_LOOKBACK_SECONDS") / TWAP_WINDOW_SECONDS;
+const CHECKPOINT_NUM = TWAP_WINDOWS + 1;
+const DEPOSIT_FLOOR_BPS = BigInt(raydiumConstantNumber("DEPOSIT_FLOOR_BPS"));
 
-function raydiumConstantBytes(name: string): Buffer {
+function raydiumConstant(name: string): string {
     const constant = raydiumIdl.constants!.find((c) => c.name === name);
     if (constant === null || constant === undefined) {
         throw new Error(`bad raydium constant name: ${name}`);
     }
-    return Buffer.from(JSON.parse(constant.value));
+    return constant.value;
+}
+
+function raydiumConstantBytes(name: string): Buffer {
+    return Buffer.from(JSON.parse(raydiumConstant(name)));
+}
+
+function raydiumConstantNumber(name: string): number {
+    return Number(raydiumConstant(name));
 }
 
 export function getRaydiumAuthorityAndBump(): [PublicKey, number] {
     return PublicKey.findProgramAddressSync([raydiumConstantBytes("AUTH_SEED")], RAYDIUM_CP_SWAP_PROGRAM_ID);
-}
-
-export function getAmmConfigAddressAndBump(
-    index: number = baseProgram.constants.raydiumAmmConfigIndex,
-): [PublicKey, number] {
-    const indexBytes = Buffer.alloc(2);
-    indexBytes.writeUInt16BE(index);
-    return PublicKey.findProgramAddressSync(
-        [raydiumConstantBytes("AMM_CONFIG_SEED"), indexBytes],
-        RAYDIUM_CP_SWAP_PROGRAM_ID,
-    );
-}
-
-export function getAmmConfigAddress(index?: number): PublicKey {
-    return getAmmConfigAddressAndBump(index)[0];
 }
 
 /** Raydium orders a pool's tokens by ascending pubkey bytes. */
@@ -67,18 +58,13 @@ export function getPoolAddresses(poolState: PublicKey = baseProgram.constants.co
     const vault = (mint: PublicKey) =>
         PublicKey.findProgramAddressSync(
             [raydiumConstantBytes("POOL_VAULT_SEED"), poolState.toBuffer(), mint.toBuffer()],
-            RAYDIUM_CP_SWAP_PROGRAM_ID,
+            RAYDIUM_CP_SWAP_PROGRAM_ID
         )[0];
     return {
         poolState,
-        ammConfig: getAmmConfigAddress(),
-        lpMint: PublicKey.findProgramAddressSync(
-            [raydiumConstantBytes("POOL_LP_MINT_SEED"), poolState.toBuffer()],
-            RAYDIUM_CP_SWAP_PROGRAM_ID,
-        )[0],
         observationState: PublicKey.findProgramAddressSync(
             [raydiumConstantBytes("OBSERVATION_SEED"), poolState.toBuffer()],
-            RAYDIUM_CP_SWAP_PROGRAM_ID,
+            RAYDIUM_CP_SWAP_PROGRAM_ID
         )[0],
         poolComptokenVault: vault(unstakedMint),
         poolUsdcVault: vault(usdcMint),
@@ -87,97 +73,70 @@ export function getPoolAddresses(poolState: PublicKey = baseProgram.constants.co
 
 export type PoolAddresses = ReturnType<typeof getPoolAddresses>;
 
-export async function createAmmConfigAddedAccount({
-    address = getAmmConfigAddress(),
-    tradeFeeRate = 0,
-    protocolFeeRate = 0,
-    fundFeeRate = 0,
-    creatorFeeRate = 0,
-}: {
-    address?: PublicKey;
-    tradeFeeRate?: number;
-    protocolFeeRate?: number;
-    fundFeeRate?: number;
-    creatorFeeRate?: number;
-} = {}): Promise<AddedAccount> {
-    const [, bump] = getAmmConfigAddressAndBump();
-    const accountData = {
-        bump,
-        disable_create_pool: false,
-        index: baseProgram.constants.raydiumAmmConfigIndex,
-        trade_fee_rate: new BN(tradeFeeRate),
-        protocol_fee_rate: new BN(protocolFeeRate),
-        fund_fee_rate: new BN(fundFeeRate),
-        create_pool_fee: new BN(0),
-        protocol_owner: Keypair.generate().publicKey,
-        fund_owner: Keypair.generate().publicKey,
-        creator_fee_rate: new BN(creatorFeeRate),
-        padding: new Array(15).fill(new BN(0)),
-    };
-    const data = await raydiumCoder.accounts.encode("AmmConfig", accountData);
+/** Prices of both tokens in terms of each other (raw units), as raydium's Q32.32 `Prices`. */
+export type Prices = { token0X32: bigint; token1X32: bigint };
 
-    return {
-        address,
-        info: {
-            owner: RAYDIUM_CP_SWAP_PROGRAM_ID,
-            data,
-            executable: false,
-            lamports: 1_000_000_000, // arbitrary lamport amount
-        },
-    };
+/** The prices of a pool with the given reserves. */
+export function poolPrices(comptokenReserve: bigint, usdcReserve: bigint): Prices {
+    const comptokenX32 = (usdcReserve * Q32) / comptokenReserve;
+    const usdcX32 = (comptokenReserve * Q32) / usdcReserve;
+    return isComptokenToken0()
+        ? { token0X32: comptokenX32, token1X32: usdcX32 }
+        : { token0X32: usdcX32, token1X32: comptokenX32 };
+}
+
+/** Mirrors raydium's deposit_room: how much comptoken fits before its price drops to the floor below the anchor. */
+export function depositRoom(comptokenReserve: bigint, usdcReserve: bigint, anchor: Prices): bigint {
+    const anchorX32 = isComptokenToken0() ? anchor.token0X32 : anchor.token1X32;
+    const room = (usdcReserve * Q32 * 10_000n) / (anchorX32 * DEPOSIT_FLOOR_BPS) - comptokenReserve;
+    return room > 0n ? room : 0n;
+}
+
+/** Days since the unix epoch, as in PoolState's anchor_day. */
+export function unixDay(date: Date = new Date()): number {
+    return Math.floor(date.getTime() / 1000 / SECONDS_PER_DAY);
 }
 
 export async function createPoolStateAddedAccount({
     pool,
-    lpSupply,
-    overrides = {},
+    anchorDay = 0,
+    anchorPrices = { token0X32: 0n, token1X32: 0n },
 }: {
     pool: PoolAddresses;
-    lpSupply: bigint;
-    /** overrides for individual (snake_case) PoolState fields, e.g. to point the pool at the wrong lp_mint */
-    overrides?: Record<string, unknown>;
+    /** day of the last deposit that set the anchor; 0 if there hasn't been one */
+    anchorDay?: number;
+    anchorPrices?: Prices;
 }): Promise<AddedAccount> {
-    const comptokenIsToken0 = isComptokenToken0();
-    const unstakedMint = getUnstakedMintAddress(baseProgram);
-    const usdcMint = baseProgram.constants.usdcMintAddress;
-    const comptokenSide = { vault: pool.poolComptokenVault, mint: unstakedMint, program: TOKEN_2022_PROGRAM_ID };
-    const usdcSide = { vault: pool.poolUsdcVault, mint: usdcMint, program: TOKEN_PROGRAM_ID };
-    const [token0, token1] = comptokenIsToken0 ? [comptokenSide, usdcSide] : [usdcSide, comptokenSide];
-    const comptokenDecimals = baseProgram.constants.mintDecimals;
+    const comptokenSide = {
+        vault: pool.poolComptokenVault,
+        mint: getUnstakedMintAddress(baseProgram),
+        program: TOKEN_2022_PROGRAM_ID,
+        decimals: baseProgram.constants.mintDecimals,
+    };
+    const usdcSide = {
+        vault: pool.poolUsdcVault,
+        mint: baseProgram.constants.usdcMintAddress,
+        program: TOKEN_PROGRAM_ID,
+        decimals: USDC_DECIMALS,
+    };
+    const [token0, token1] = isComptokenToken0() ? [comptokenSide, usdcSide] : [usdcSide, comptokenSide];
     const [, authBump] = getRaydiumAuthorityAndBump();
 
-    const accountData = {
-        amm_config: pool.ammConfig,
-        pool_creator: Keypair.generate().publicKey,
+    const data = await raydiumCoder.accounts.encode("PoolState", {
         token_0_vault: token0.vault,
         token_1_vault: token1.vault,
-        lp_mint: pool.lpMint,
         token_0_mint: token0.mint,
         token_1_mint: token1.mint,
         token_0_program: token0.program,
         token_1_program: token1.program,
         observation_key: pool.observationState,
         auth_bump: authBump,
-        status: 0, // deposit, withdraw and swap all enabled
-        lp_mint_decimals: LP_MINT_DECIMALS,
-        mint_0_decimals: comptokenIsToken0 ? comptokenDecimals : USDC_DECIMALS,
-        mint_1_decimals: comptokenIsToken0 ? USDC_DECIMALS : comptokenDecimals,
-        lp_supply: new BN(lpSupply.toString()),
-        protocol_fees_token_0: new BN(0),
-        protocol_fees_token_1: new BN(0),
-        fund_fees_token_0: new BN(0),
-        fund_fees_token_1: new BN(0),
-        open_time: new BN(0),
-        recent_epoch: new BN(0),
-        creator_fee_on: 0,
-        enable_creator_fee: false,
-        padding1: new Array(6).fill(0),
-        creator_fees_token_0: new BN(0),
-        creator_fees_token_1: new BN(0),
-        padding: new Array(28).fill(new BN(0)),
-        ...overrides,
-    };
-    const data = await raydiumCoder.accounts.encode("PoolState", accountData);
+        mint_0_decimals: token0.decimals,
+        mint_1_decimals: token1.decimals,
+        anchor_day: new BN(anchorDay),
+        anchor_token_0_price_x32: new BN(anchorPrices.token0X32.toString()),
+        anchor_token_1_price_x32: new BN(anchorPrices.token1X32.toString()),
+    });
     expect(data.length).to.equal(raydiumCoder.accounts.size("PoolState"), "PoolState data length mismatch");
 
     return {
@@ -191,72 +150,40 @@ export async function createPoolStateAddedAccount({
     };
 }
 
-export type ObservationSample = {
-    /** unix timestamp (seconds) of the observation */
-    timestamp: number;
-    /** price of token_0 in token_1 (raw units) over the period leading up to this observation */
-    token0Price: number;
-};
-
-/** Q32.32 price of token_0 in token_1, as raydium's oracle records it. */
-function toX32(price: number): bigint {
-    // split to keep precision for prices that aren't small integers
-    const scaled = BigInt(Math.round(price * 2 ** 20));
-    return (scaled * Q32) >> 20n;
-}
-
-/**
- * Builds an observation state whose ring buffer holds `samples` in order, accumulated the way raydium does (each
- * sample's price applies over the time since the previous sample).
- */
+/** Builds the oracle of a pool that has always traded at `prices`, last updated at `now` (unix seconds). */
 export function createObservationStateAddedAccount({
     pool,
-    samples,
-    initialized = true,
+    prices,
+    now = Math.floor(Date.now() / 1000),
 }: {
     pool: PoolAddresses;
-    samples: ObservationSample[];
-    initialized?: boolean;
+    prices: Prices;
+    now?: number;
 }): AddedAccount {
-    expect(samples.length).to.be.within(1, OBSERVATION_NUM);
-    const observations = new Array(OBSERVATION_NUM).fill({ blockTimestamp: 0n, cumulative0: 0n, cumulative1: 0n });
-    let cumulative0 = 0n;
-    let cumulative1 = 0n;
-    let previousTimestamp = samples[0].timestamp;
-    samples.forEach(({ timestamp, token0Price }, i) => {
-        const elapsed = BigInt(timestamp - previousTimestamp);
-        const price0X32 = toX32(token0Price);
-        cumulative0 += price0X32 * elapsed;
-        cumulative1 += ((Q32 * Q32) / price0X32) * elapsed;
-        observations[i] = { blockTimestamp: BigInt(timestamp), cumulative0, cumulative1 };
-        previousTimestamp = timestamp;
+    const cumulativeAt = (timestamp: number): Prices => ({
+        token0X32: prices.token0X32 * BigInt(timestamp),
+        token1X32: prices.token1X32 * BigInt(timestamp),
     });
+    const checkpoints = new Array<Prices>(CHECKPOINT_NUM);
+    const currentWindow = Math.floor(now / TWAP_WINDOW_SECONDS);
+    for (let window = currentWindow - TWAP_WINDOWS; window <= currentWindow; window++) {
+        checkpoints[window % CHECKPOINT_NUM] = cumulativeAt(window * TWAP_WINDOW_SECONDS);
+    }
 
     // ObservationState is too large for raydiumCoder.accounts.encode's fixed buffer, so encode manually (packed layout)
     const data = Buffer.alloc(raydiumCoder.accounts.size("ObservationState"));
     let offset = 0;
     data.set(raydiumCoder.accounts.accountDiscriminator("ObservationState"), offset);
     offset += 8;
-    data.writeUInt8(initialized ? 1 : 0, offset);
-    offset += 1;
-    data.writeUInt16LE(samples.length - 1, offset); // observation_index
-    offset += 2;
     data.set(pool.poolState.toBuffer(), offset);
     offset += 32;
-    for (const { blockTimestamp, cumulative0, cumulative1 } of observations) {
-        data.writeBigUInt64LE(blockTimestamp, offset);
-        offset += 8;
-        offset = writeU128LE(cumulative0, data, offset);
-        offset = writeU128LE(cumulative1, data, offset);
-    }
-    data.writeBigUInt64LE(BigInt(previousTimestamp), offset); // last_update_timestamp
+    data.writeBigUInt64LE(BigInt(now), offset); // last_update_timestamp
     offset += 8;
-    offset += 3 * 8; // padding
+    for (const { token0X32, token1X32 } of [prices, cumulativeAt(now), ...checkpoints]) {
+        offset = writeU128LE(token0X32, data, offset);
+        offset = writeU128LE(token1X32, data, offset);
+    }
     expect(offset).to.equal(data.length, "ObservationState data length mismatch");
-
-    const decoded = raydiumCoder.accounts.decode("ObservationState", data);
-    expect(decoded.observation_index).to.equal(samples.length - 1);
-    expect(decoded.last_update_timestamp.toString()).to.equal(previousTimestamp.toString());
 
     return {
         address: pool.observationState,
@@ -276,57 +203,30 @@ function writeU128LE(value: bigint, buffer: Buffer, offset: number): number {
     return offset + 16;
 }
 
-/** Observation history in which the pool has traded at a constant `token0Price` for the past `historySeconds`. */
-export function steadyPriceHistory({
-    token0Price,
-    historySeconds = 2 * Number(baseProgram.constants.liquidityTwapMinWindowSeconds),
-    now = Math.floor(Date.now() / 1000),
-}: {
-    token0Price: number;
-    historySeconds?: number;
-    now?: number;
-}): ObservationSample[] {
-    // last observation a minute ago, so the next swap starts a new observation rather than accumulating into it
-    const latest = now - 60;
-    return [
-        { timestamp: latest - historySeconds, token0Price },
-        { timestamp: latest, token0Price },
-    ];
-}
-
-/** Spot price of token_0 in token_1 for the given comptoken/usdc reserves. */
-export function token0SpotPrice(comptokenReserve: bigint, usdcReserve: bigint): number {
-    return isComptokenToken0()
-        ? Number(usdcReserve) / Number(comptokenReserve)
-        : Number(comptokenReserve) / Number(usdcReserve);
-}
-
 /**
- * All accounts making up the COMP/USDC pool (amm config, pool state, oracle, vaults and lp mint). By default the
- * oracle shows the pool having traded at its current spot price for longer than the TWAP window.
+ * All accounts making up a COMP/USDC pool (pool state, oracle and vaults). By default the oracle shows the pool having
+ * always traded at its current price, and there hasn't been a deposit yet.
  */
 export async function createComptokenUsdcPoolAddedAccounts({
+    pool = getPoolAddresses(),
     comptokenReserve,
     usdcReserve,
-    lpSupply = sqrt(comptokenReserve * usdcReserve),
-    observations = steadyPriceHistory({ token0Price: token0SpotPrice(comptokenReserve, usdcReserve) }),
-    ammConfig = {},
-    poolStateOverrides = {},
+    oraclePrices = poolPrices(comptokenReserve, usdcReserve),
+    anchorDay,
+    anchorPrices,
 }: {
+    pool?: PoolAddresses;
     comptokenReserve: bigint;
     usdcReserve: bigint;
-    lpSupply?: bigint;
-    observations?: ObservationSample[];
-    ammConfig?: Parameters<typeof createAmmConfigAddedAccount>[0];
-    poolStateOverrides?: Record<string, unknown>;
+    oraclePrices?: Prices;
+    anchorDay?: number;
+    anchorPrices?: Prices;
 }): Promise<{ pool: PoolAddresses; accounts: AddedAccount[] }> {
-    const pool = getPoolAddresses();
     const [raydiumAuthority] = getRaydiumAuthorityAndBump();
 
     const accounts = [
-        await createAmmConfigAddedAccount(ammConfig),
-        await createPoolStateAddedAccount({ pool, lpSupply, overrides: poolStateOverrides }),
-        createObservationStateAddedAccount({ pool, samples: observations }),
+        await createPoolStateAddedAccount({ pool, anchorDay, anchorPrices }),
+        createObservationStateAddedAccount({ pool, prices: oraclePrices }),
         createTokenAccountAddedAccount({
             address: pool.poolComptokenVault,
             mint: getUnstakedMintAddress(baseProgram),
@@ -341,13 +241,6 @@ export async function createComptokenUsdcPoolAddedAccounts({
             amount: usdcReserve,
             tokenProgram: TOKEN_PROGRAM_ID,
         }),
-        createMintAddedAccount({
-            address: pool.lpMint,
-            mintAuthority: raydiumAuthority,
-            supply: lpSupply,
-            decimals: LP_MINT_DECIMALS,
-            tokenProgram: TOKEN_PROGRAM_ID,
-        }),
     ];
 
     return { pool, accounts };
@@ -358,33 +251,19 @@ export async function fetchPoolState(program: ComptokenProgram, pool: PoolAddres
     return raydiumCoder.accounts.decode("PoolState", info!.data);
 }
 
-export function sqrt(value: bigint): bigint {
-    if (value < 2n) {
-        return value;
-    }
-    let x = BigInt(Math.floor(Math.sqrt(Number(value))));
-    while (x * x > value) x--;
-    while ((x + 1n) * (x + 1n) <= value) x++;
-    return x;
-}
-
-export async function addLiquidity({
+export function addLiquidityBuilder({
     program,
     pool,
     accounts = {},
 }: {
     program: ComptokenProgram;
     pool: PoolAddresses;
-    accounts?: Partial<Omit<PoolAddresses, "poolState">>;
+    accounts?: Partial<PoolAddresses>;
 }) {
-    return program.methods
-        .addLiquidity()
-        .accountsPartial({
-            lpMint: accounts.lpMint ?? pool.lpMint,
-            poolComptokenVault: accounts.poolComptokenVault ?? pool.poolComptokenVault,
-            poolUsdcVault: accounts.poolUsdcVault ?? pool.poolUsdcVault,
-            ammConfig: accounts.ammConfig ?? pool.ammConfig,
-            observationState: accounts.observationState ?? pool.observationState,
-        })
-        .rpc();
+    // comptoken.js's bundled IDL types still describe add_liquidity's accounts for the old raydium fork
+    return (program as any).methods.addLiquidity().accountsPartial({ ...pool, ...accounts });
+}
+
+export async function addLiquidity(args: Parameters<typeof addLiquidityBuilder>[0]): Promise<string> {
+    return addLiquidityBuilder(args).rpc();
 }

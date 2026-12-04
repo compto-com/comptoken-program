@@ -55,7 +55,7 @@ function createUpgradeableProgramAddedAccounts(programId: PublicKey, elf: Buffer
     ];
 }
 
-// our raydium cp-swap fork (compto-com/raydium-cp-swap @ 03cc91dc, default features), which add_liquidity CPIs into.
+// our raydium cp-swap fork (compto-com/raydium-cp-swap @ f988da71, default features), which add_liquidity CPIs into.
 // added as accounts rather than via startAnchor's extra programs, which only searches for .so files relative to the
 // current working directory
 const raydiumCpSwapProgram = createUpgradeableProgramAddedAccounts(

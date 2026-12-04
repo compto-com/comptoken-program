@@ -1,35 +1,25 @@
-import { addresses, transactions, type ComptokenProgram } from "@compto/comptoken.js";
-import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { transactions, type ComptokenProgram } from "@compto/comptoken.js";
+import { Keypair, type PublicKey } from "@solana/web3.js";
 import { expect } from "chai";
-import type { AddedAccount } from "solana-bankrun";
-const { getGlobalDataAddress } = addresses;
-const { dailyDistribution } = transactions;
+import { Clock, type AddedAccount, type ProgramTestContext } from "solana-bankrun";
+const { dailyDistribution, methodBuilders } = transactions;
 
 import {
-    baseProgram,
     createComptokenLiquidityTokenAccountAddedAccount,
     createGlobalDataAddedAccount,
-    createMintAddedAccount,
     createStakedMintAddedAccount,
     createUnstakedMintAddedAccount,
-    createUsdcLiquidityTokenAccountAddedAccount,
-    createUsdcMintAddedAccount,
     getComptokenLiquidityTokenAccountAddress,
-    getUsdcLiquidityTokenAccountAddress,
 } from "./utils/accountPreinitHelpers.ts";
 import {
     addLiquidity,
-    createAmmConfigAddedAccount,
+    addLiquidityBuilder,
     createComptokenUsdcPoolAddedAccounts,
-    createObservationStateAddedAccount,
-    createPoolStateAddedAccount,
+    depositRoom,
     fetchPoolState,
-    getAmmConfigAddress,
     getPoolAddresses,
-    sqrt,
-    steadyPriceHistory,
-    token0SpotPrice,
+    poolPrices,
+    unixDay,
     type PoolAddresses,
 } from "./utils/raydiumHelpers.ts";
 import { normalizeTime, prepareTest, subtractDays } from "./utils/utils.ts";
@@ -37,17 +27,18 @@ import { normalizeTime, prepareTest, subtractDays } from "./utils/utils.ts";
 // 1,000,000.00 COMP against 10,000.000000 USDC, i.e. 1 COMP = $0.01 (100 raw usdc per raw comptoken)
 const POOL_COMPTOKEN_RESERVE = 100_000_000n;
 const POOL_USDC_RESERVE = 10_000_000_000n;
-const MAX_DEVIATION = Number(baseProgram.constants.liquidityMaxPriceDeviationBps) / 10_000;
-const TWAP_MIN_WINDOW_SECONDS = Number(baseProgram.constants.liquidityTwapMinWindowSeconds);
+const POOL_PRICES = poolPrices(POOL_COMPTOKEN_RESERVE, POOL_USDC_RESERVE);
+// floor(10,000,000,000 / (100 * 0.98)) - 100,000,000
+const POOL_ROOM = 2_040_816n;
 
 async function setup({
     comptokenBalance = 0n,
-    usdcBalance = 0n,
+    globalData = {},
     pool: poolOptions = {},
     extraAccounts = [],
 }: {
     comptokenBalance?: bigint;
-    usdcBalance?: bigint;
+    globalData?: Parameters<typeof createGlobalDataAddedAccount>[0];
     pool?: Partial<Parameters<typeof createComptokenUsdcPoolAddedAccounts>[0]>;
     extraAccounts?: AddedAccount[];
 } = {}) {
@@ -57,407 +48,257 @@ async function setup({
         ...poolOptions,
     });
     const accounts = await Promise.all([
-        createGlobalDataAddedAccount(),
-        createUnstakedMintAddedAccount({ supply: 1_000_000_000_000n }),
-        createUsdcMintAddedAccount(),
+        createGlobalDataAddedAccount(globalData),
+        createStakedMintAddedAccount({ supply: 40_000 }),
+        createUnstakedMintAddedAccount({ supply: 20_000 }),
         createComptokenLiquidityTokenAccountAddedAccount({ amount: comptokenBalance }),
-        createUsdcLiquidityTokenAccountAddedAccount({ amount: usdcBalance }),
     ]);
-    const { program } = await prepareTest([...accounts, ...poolAccounts, ...extraAccounts]);
-    return { program, pool };
-}
-
-function getLpTokenAccountAddress(pool: PoolAddresses): PublicKey {
-    return getAssociatedTokenAddressSync(pool.lpMint, getGlobalDataAddress(baseProgram), true, TOKEN_PROGRAM_ID);
+    const { context, program } = await prepareTest([...accounts, ...poolAccounts, ...extraAccounts]);
+    return { context, program, pool };
 }
 
 async function tokenBalance(program: ComptokenProgram, address: PublicKey): Promise<bigint> {
-    try {
-        const info = await program.provider.connection.getAccountInfo(address);
-        // amount is at the same offset for token and token-2022 accounts
-        return info!.data.readBigUInt64LE(64);
-    } catch {
-        // bankrun throws for missing accounts (e.g. the lp token account before add_liquidity first creates it)
-        return 0n;
-    }
+    const info = await program.provider.connection.getAccountInfo(address);
+    // amount is at the same offset for token and token-2022 accounts
+    return info!.data.readBigUInt64LE(64);
 }
 
 async function snapshot(program: ComptokenProgram, pool: PoolAddresses) {
     const poolState = await fetchPoolState(program, pool);
     return {
         comptokenBalance: await tokenBalance(program, getComptokenLiquidityTokenAccountAddress()),
-        usdcBalance: await tokenBalance(program, getUsdcLiquidityTokenAccountAddress()),
         poolComptokenVault: await tokenBalance(program, pool.poolComptokenVault),
         poolUsdcVault: await tokenBalance(program, pool.poolUsdcVault),
-        lpBalance: await tokenBalance(program, getLpTokenAccountAddress(pool)),
-        lpSupply: BigInt(poolState.lp_supply.toString()),
-        observationState: (await program.provider.connection.getAccountInfo(pool.observationState))!.data,
+        anchorDay: Number(poolState.anchor_day),
+        anchorPrices: {
+            token0X32: BigInt(poolState.anchor_token_0_price_x32.toString()),
+            token1X32: BigInt(poolState.anchor_token_1_price_x32.toString()),
+        },
     };
 }
 
 type Snapshot = Awaited<ReturnType<typeof snapshot>>;
 
-/** Mirrors comptoken_swap_amount: x = sqrt(PQ(P + C) / (Q + R)) - P, clamped to [0, C]. */
-function expectedSwapAmount(P: bigint, Q: bigint, C: bigint, R: bigint): bigint {
-    if (Q + R === 0n) {
-        return 0n;
-    }
-    const x = sqrt((P * Q * (P + C)) / (Q + R)) - P;
-    return x < 0n ? 0n : x > C ? C : x;
-}
-
-function ceilDiv(a: bigint, b: bigint): bigint {
-    return (a + b - 1n) / b;
-}
-
-/** Mirrors add_liquidity_pool_share against a fee-free pool, returning the expected state afterwards. */
-function expectedAddLiquidity(before: Snapshot) {
-    const { poolComptokenVault: P, poolUsdcVault: Q, comptokenBalance: C, usdcBalance: R, lpSupply: L } = before;
-
-    const swapIn = expectedSwapAmount(P, Q, C, R);
-    const swapOut = (Q * swapIn) / (P + swapIn);
-    const swapped = swapOut > 0n;
-    const [comptoken, usdc] = swapped ? [C - swapIn, R + swapOut] : [C, R];
-    const [poolComptoken, poolUsdc] = swapped ? [P + swapIn, Q - swapOut] : [P, Q];
-
-    let lp = 0n;
-    if (comptoken > 0n && usdc > 0n) {
-        const lpFromComptoken = (comptoken * L) / poolComptoken;
-        const lpFromUsdc = (usdc * L) / poolUsdc;
-        const maxLp = lpFromComptoken < lpFromUsdc ? lpFromComptoken : lpFromUsdc;
-        if (maxLp > 1n) {
-            lp = maxLp - (maxLp / 1000n + 1n);
-        }
-    }
-    // raydium rounds the amounts required for an lp amount up
-    const depositedComptoken = lp > 0n ? ceilDiv(lp * poolComptoken, L) : 0n;
-    const depositedUsdc = lp > 0n ? ceilDiv(lp * poolUsdc, L) : 0n;
-
-    return {
-        swapped,
-        comptokenBalance: comptoken - depositedComptoken,
-        usdcBalance: usdc - depositedUsdc,
-        poolComptokenVault: poolComptoken + depositedComptoken,
-        poolUsdcVault: poolUsdc + depositedUsdc,
-        lpMinted: lp,
-    };
-}
-
-function expectUnchanged(before: Snapshot, after: Snapshot) {
-    expect(after.comptokenBalance).to.equal(before.comptokenBalance, "comptoken balance should be unchanged");
-    expect(after.usdcBalance).to.equal(before.usdcBalance, "usdc balance should be unchanged");
-    expect(after.poolComptokenVault).to.equal(before.poolComptokenVault, "pool comptoken vault should be unchanged");
+function expectDeposited(before: Snapshot, after: Snapshot, amount: bigint) {
+    expect(after.comptokenBalance).to.equal(before.comptokenBalance - amount, "comptoken balance");
+    expect(after.poolComptokenVault).to.equal(before.poolComptokenVault + amount, "pool comptoken vault");
     expect(after.poolUsdcVault).to.equal(before.poolUsdcVault, "pool usdc vault should be unchanged");
-    expect(after.lpBalance).to.equal(before.lpBalance, "no lp tokens should be minted");
-    expect(after.lpSupply).to.equal(before.lpSupply, "pool lp supply should be unchanged");
-    expect(after.observationState.equals(before.observationState), "no swap should have hit the oracle").to.be.true;
+}
+
+/** Moves to a new blockhash, so that a repeated transaction isn't rejected as a duplicate. */
+async function advanceBlock(context: ProgramTestContext) {
+    context.warpToSlot((await context.banksClient.getSlot()) + 1n);
+}
+
+async function advanceDay(context: ProgramTestContext) {
+    await advanceBlock(context);
+    const clock = await context.banksClient.getClock();
+    context.setClock(
+        new Clock(
+            clock.slot,
+            clock.epochStartTimestamp,
+            clock.epoch,
+            clock.leaderScheduleEpoch,
+            clock.unixTimestamp + 86_400n
+        )
+    );
 }
 
 async function expectAddLiquidityError(promise: Promise<unknown>, pattern: RegExp, description: string) {
-    let threw = false;
+    let error: any;
     try {
         await promise;
-    } catch (err: any) {
-        threw = true;
-        const msg = err?.error?.errorCode?.code ?? err?.error?.errorMessage ?? String(err?.message ?? err);
-        expect(String(msg)).to.match(pattern, `Expected ${description}, got: ${msg}`);
+    } catch (err) {
+        error = err;
     }
-    expect(threw, `Expected add_liquidity to fail with ${description}`).to.be.true;
+    expect(error, `Expected add_liquidity to fail with ${description}`).to.not.be.undefined;
+    // the logs name the error that was actually thrown. the client would look raydium's error codes up in comptoken's
+    // IDL, where they mean something else
+    const message = [error.message, ...(error.logs ?? [])].join("\n");
+    expect(message).to.match(pattern, `Expected ${description}`);
 }
 
 describe("add_liquidity", () => {
     describe("depositing", () => {
-        it("swaps part of the comptoken balance for usdc and deposits both into the pool", async () => {
+        it("deposits the whole balance when it fits above the price floor", async () => {
             const { program, pool } = await setup({ comptokenBalance: 1_000_000n });
             const before = await snapshot(program, pool);
-            const expected = expectedAddLiquidity(before);
-            expect(expected.swapped, "test setup should require a swap").to.be.true;
 
             await addLiquidity({ program, pool });
 
             const after = await snapshot(program, pool);
-            expect(after.comptokenBalance).to.equal(expected.comptokenBalance);
-            expect(after.usdcBalance).to.equal(expected.usdcBalance);
-            expect(after.poolComptokenVault).to.equal(expected.poolComptokenVault);
-            expect(after.poolUsdcVault).to.equal(expected.poolUsdcVault);
-            expect(after.lpBalance).to.equal(expected.lpMinted);
-            expect(after.lpSupply).to.equal(before.lpSupply + expected.lpMinted);
-
-            // the swap sizing should leave almost nothing behind on either side (the lp amount is shaved by ~0.1%)
-            expect(Number(after.comptokenBalance)).to.be.lessThan(Number(before.comptokenBalance) * 0.005);
-            expect(after.lpBalance > 0n, "global_data should hold lp tokens").to.be.true;
-            expect(after.observationState.equals(before.observationState), "the swap should update the oracle").to.be
-                .false;
+            expectDeposited(before, after, 1_000_000n);
+            expect(after.anchorDay).to.equal(unixDay());
+            expect(after.anchorPrices).to.deep.equal(POOL_PRICES);
         });
 
-        it("accounts for an existing usdc balance when sizing the swap", async () => {
-            const { program, pool } = await setup({ comptokenBalance: 1_000_000n, usdcBalance: 25_000_000n });
+        it("deposits down to the price floor and keeps the rest", async () => {
+            const { program, pool } = await setup({ comptokenBalance: 5_000_000n });
             const before = await snapshot(program, pool);
-            const expected = expectedAddLiquidity(before);
-            expect(expected.swapped, "test setup should require a swap").to.be.true;
+
+            await addLiquidity({ program, pool });
+
+            expectDeposited(before, await snapshot(program, pool), POOL_ROOM);
+        });
+
+        it("sets the day's anchor even when there is no comptoken to deposit", async () => {
+            const { program, pool } = await setup({ comptokenBalance: 0n });
+            const before = await snapshot(program, pool);
+            expect(before.anchorDay).to.equal(0);
 
             await addLiquidity({ program, pool });
 
             const after = await snapshot(program, pool);
-            expect(after.comptokenBalance).to.equal(expected.comptokenBalance);
-            expect(after.usdcBalance).to.equal(expected.usdcBalance);
-            expect(after.lpBalance).to.equal(expected.lpMinted);
-            expect(Number(after.comptokenBalance)).to.be.lessThan(Number(before.comptokenBalance) * 0.005);
-            expect(Number(after.usdcBalance)).to.be.lessThan(Number(before.usdcBalance) * 0.005);
+            expectDeposited(before, after, 0n);
+            expect(after.anchorDay).to.equal(unixDay());
+            expect(after.anchorPrices).to.deep.equal(POOL_PRICES);
         });
 
-        it("deposits without swapping when the held balances already match the pool ratio", async () => {
-            const comptokenBalance = 1_000_000n;
-            const usdcBalance = (comptokenBalance * POOL_USDC_RESERVE) / POOL_COMPTOKEN_RESERVE;
-            const { program, pool } = await setup({ comptokenBalance, usdcBalance });
-            const before = await snapshot(program, pool);
-            const expected = expectedAddLiquidity(before);
-            expect(expected.swapped, "test setup should not require a swap").to.be.false;
-
-            await addLiquidity({ program, pool });
-
-            const after = await snapshot(program, pool);
-            expect(after.comptokenBalance).to.equal(expected.comptokenBalance);
-            expect(after.usdcBalance).to.equal(expected.usdcBalance);
-            expect(after.lpBalance).to.equal(expected.lpMinted);
-            expect(after.lpBalance > 0n).to.be.true;
-            expect(after.observationState.equals(before.observationState), "no swap should have hit the oracle").to.be
-                .true;
-        });
-
-        it("does nothing when there is no comptoken to add", async () => {
-            const { program, pool } = await setup({ comptokenBalance: 0n, usdcBalance: 5_000_000n });
-            const before = await snapshot(program, pool);
-
-            await addLiquidity({ program, pool });
-
-            expectUnchanged(before, await snapshot(program, pool));
-        });
-
-        it("can be called again once the lp token account exists", async () => {
-            const { program, pool } = await setup({ comptokenBalance: 1_000_000n });
-
+        it("deposits nothing when called again at the price floor", async () => {
+            const { context, program, pool } = await setup({ comptokenBalance: 5_000_000n });
             await addLiquidity({ program, pool });
             const afterFirst = await snapshot(program, pool);
-            expect(afterFirst.lpBalance > 0n).to.be.true;
 
+            await advanceBlock(context);
             await addLiquidity({ program, pool });
+
             const afterSecond = await snapshot(program, pool);
-            expect(afterSecond.lpBalance >= afterFirst.lpBalance, "lp balance should not decrease").to.be.true;
-            expect(afterSecond.comptokenBalance <= afterFirst.comptokenBalance).to.be.true;
+            expectDeposited(afterFirst, afterSecond, 0n);
+            expect(afterSecond.anchorPrices).to.deep.equal(afterFirst.anchorPrices);
         });
 
-        it("deposits the comptoken minted by daily_distribution", async () => {
-            const { pool, accounts: poolAccounts } = await createComptokenUsdcPoolAddedAccounts({
-                comptokenReserve: POOL_COMPTOKEN_RESERVE,
-                usdcReserve: POOL_USDC_RESERVE,
+        it("tops up against the existing anchor when buys have raised the price since", async () => {
+            // the oracle has caught up with the higher price, so re-anchoring would give a different amount
+            const comptokenReserve = 99_000_000n;
+            const usdcReserve = 10_101_010_101n;
+            const { program, pool } = await setup({
+                comptokenBalance: 10_000_000n,
+                pool: { comptokenReserve, usdcReserve, anchorDay: unixDay(), anchorPrices: POOL_PRICES },
             });
-            const accounts = await Promise.all([
-                createGlobalDataAddedAccount({
-                    totalMinedToday: 5_500,
-                    highWaterMark: 4_000,
-                    lastUpdate: normalizeTime(subtractDays(new Date(), 1)),
-                }),
-                createStakedMintAddedAccount({ supply: 40_000 }),
-                createUnstakedMintAddedAccount({ supply: 20_000 }),
-                createUsdcMintAddedAccount(),
-                createComptokenLiquidityTokenAccountAddedAccount(),
-                createUsdcLiquidityTokenAccountAddedAccount(),
-            ]);
-            const { program } = await prepareTest([...accounts, ...poolAccounts]);
-
-            await dailyDistribution({ program });
             const before = await snapshot(program, pool);
-            expect(before.comptokenBalance > 0n, "daily_distribution should mint the liquidity pool's share").to.be
-                .true;
-            const expected = expectedAddLiquidity(before);
+            const room = depositRoom(comptokenReserve, usdcReserve, POOL_PRICES);
+            expect(room).to.not.equal(
+                depositRoom(comptokenReserve, usdcReserve, poolPrices(comptokenReserve, usdcReserve))
+            );
 
             await addLiquidity({ program, pool });
 
             const after = await snapshot(program, pool);
-            expect(after.comptokenBalance).to.equal(expected.comptokenBalance);
-            expect(after.lpBalance).to.equal(expected.lpMinted);
-            expect(after.lpBalance > 0n).to.be.true;
+            expectDeposited(before, after, room);
+            expect(after.anchorPrices).to.deep.equal(POOL_PRICES);
+        });
+
+        it("bases the floor on the TWAP rather than the spot price", async () => {
+            // the spot price has been pushed 10% below the TWAP, so there is no room
+            const { program, pool } = await setup({
+                comptokenBalance: 1_000_000n,
+                pool: { oraclePrices: poolPrices(POOL_COMPTOKEN_RESERVE * 9n, POOL_USDC_RESERVE * 10n) },
+            });
+            const before = await snapshot(program, pool);
+
+            await addLiquidity({ program, pool });
+
+            expectDeposited(before, await snapshot(program, pool), 0n);
         });
     });
 
-    describe("sandwich protection", () => {
-        const spot = token0SpotPrice(POOL_COMPTOKEN_RESERVE, POOL_USDC_RESERVE);
+    describe("daily_distribution", () => {
+        const yesterday = normalizeTime(subtractDays(new Date(), 1));
 
-        it("defers when the oracle has less history than the TWAP window", async () => {
+        for (const { description, highWaterMark, minted, deposited } of [
+            // 5% of the high water mark increase * the distribution multiplier (146,000)
+            { description: "all of", highWaterMark: 5_400, minted: 730_000n, deposited: 730_000n },
+            { description: "as much as fits of", highWaterMark: 4_000, minted: 10_950_000n, deposited: POOL_ROOM },
+        ]) {
+            it(`deposits ${description} the comptoken it minted`, async () => {
+                const { program, pool } = await setup({
+                    globalData: { totalMinedToday: 5_500, highWaterMark, lastUpdate: yesterday },
+                });
+
+                await dailyDistribution({ program });
+                const before = await snapshot(program, pool);
+                expect(before.comptokenBalance).to.equal(minted);
+
+                await addLiquidity({ program, pool });
+
+                expectDeposited(before, await snapshot(program, pool), deposited);
+            });
+        }
+
+        it("can run in the same transaction", async () => {
             const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                pool: {
-                    observations: steadyPriceHistory({
-                        token0Price: spot,
-                        historySeconds: TWAP_MIN_WINDOW_SECONDS - 60,
-                    }),
-                },
+                globalData: { totalMinedToday: 5_500, highWaterMark: 5_400, lastUpdate: yesterday },
             });
             const before = await snapshot(program, pool);
 
-            await addLiquidity({ program, pool });
-
-            expectUnchanged(before, await snapshot(program, pool));
-        });
-
-        it("defers when the spot price is above the TWAP by more than the allowed deviation", async () => {
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                pool: { observations: steadyPriceHistory({ token0Price: spot / (1 + 2 * MAX_DEVIATION) }) },
-            });
-            const before = await snapshot(program, pool);
-
-            await addLiquidity({ program, pool });
-
-            expectUnchanged(before, await snapshot(program, pool));
-        });
-
-        it("defers when the spot price is below the TWAP by more than the allowed deviation", async () => {
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                pool: { observations: steadyPriceHistory({ token0Price: spot * (1 + 2 * MAX_DEVIATION) }) },
-            });
-            const before = await snapshot(program, pool);
-
-            await addLiquidity({ program, pool });
-
-            expectUnchanged(before, await snapshot(program, pool));
-        });
-
-        it("proceeds when the spot price is within the allowed deviation of the TWAP", async () => {
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                pool: { observations: steadyPriceHistory({ token0Price: spot * (1 + MAX_DEVIATION / 2) }) },
-            });
-            const before = await snapshot(program, pool);
-            const expected = expectedAddLiquidity(before);
-
-            await addLiquidity({ program, pool });
+            await addLiquidityBuilder({ program, pool })
+                .preInstructions([await methodBuilders.dailyDistributionBuilder({ program }).instruction()])
+                .rpc();
 
             const after = await snapshot(program, pool);
-            expect(after.lpBalance).to.equal(expected.lpMinted);
-            expect(after.lpBalance > 0n).to.be.true;
+            expect(after.comptokenBalance).to.equal(0n);
+            expect(after.poolComptokenVault).to.equal(before.poolComptokenVault + 730_000n);
+        });
+
+        it("must have run today", async () => {
+            const { program, pool } = await setup({
+                comptokenBalance: 1_000_000n,
+                globalData: { lastUpdate: yesterday },
+            });
+            const before = await snapshot(program, pool);
+
+            await expectAddLiquidityError(
+                addLiquidity({ program, pool }),
+                /DailyDistributionNotRun/,
+                "DailyDistributionNotRun"
+            );
+            expect(await snapshot(program, pool)).to.deep.equal(before);
+        });
+
+        it("is followed by a deposit that sets a new anchor each day", async () => {
+            const { context, program, pool } = await setup({ comptokenBalance: 5_000_000n });
+            await addLiquidity({ program, pool });
+            const firstDay = await snapshot(program, pool);
+
+            await advanceDay(context);
+            await dailyDistribution({ program });
+            await addLiquidity({ program, pool });
+
+            const secondDay = await snapshot(program, pool);
+            expect(secondDay.anchorDay).to.equal(firstDay.anchorDay + 1);
+            expect(secondDay.anchorPrices).to.not.deep.equal(firstDay.anchorPrices);
+            expect(secondDay.poolComptokenVault > firstDay.poolComptokenVault, "a lower anchor makes room").to.be.true;
         });
     });
 
     describe("validation", () => {
-        for (const fee of ["tradeFeeRate", "protocolFeeRate", "fundFeeRate", "creatorFeeRate"] as const) {
-            it(`fails when the amm config has a non-zero ${fee}`, async () => {
-                const { program, pool } = await setup({
-                    comptokenBalance: 1_000_000n,
-                    pool: { ammConfig: { [fee]: 2_500 } },
-                });
+        const otherPool = getPoolAddresses(Keypair.generate().publicKey);
 
-                await expectAddLiquidityError(
-                    addLiquidity({ program, pool }),
-                    /LiquidityPoolFeeNotZero|non-zero fee/i,
-                    "LiquidityPoolFeeNotZero",
-                );
-            });
-        }
-
-        it("fails when the pool's comptoken vault is empty", async () => {
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                pool: {
-                    comptokenReserve: 0n,
-                    lpSupply: 1_000n,
-                    observations: steadyPriceHistory({ token0Price: 1 }),
-                },
-            });
-
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool }),
-                /LiquidityPoolEmpty|pool is empty/i,
-                "LiquidityPoolEmpty",
-            );
-        });
-
-        it("fails when the lp mint is not the pool's", async () => {
-            const wrongLpMint = Keypair.generate().publicKey;
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                extraAccounts: [
-                    createMintAddedAccount({
-                        address: wrongLpMint,
-                        mintAuthority: Keypair.generate().publicKey,
-                        decimals: 9,
-                        tokenProgram: TOKEN_PROGRAM_ID,
-                    }),
-                ],
-            });
-
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool, accounts: { lpMint: wrongLpMint } }),
-                /ConstraintAddress|address constraint/i,
-                "ConstraintAddress",
-            );
-        });
-
-        it("fails when the observation state is not the pool's", async () => {
-            const otherPool = getPoolAddresses(Keypair.generate().publicKey);
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                extraAccounts: [
-                    createObservationStateAddedAccount({
-                        pool: otherPool,
-                        samples: steadyPriceHistory({
-                            token0Price: token0SpotPrice(POOL_COMPTOKEN_RESERVE, POOL_USDC_RESERVE),
-                        }),
-                    }),
-                ],
-            });
-
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool, accounts: { observationState: otherPool.observationState } }),
-                /ConstraintAddress|address constraint/i,
-                "ConstraintAddress",
-            );
-        });
-
-        it("fails when the amm config is not the pool's", async () => {
-            const otherAmmConfig = getAmmConfigAddress(1);
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                extraAccounts: [await createAmmConfigAddedAccount({ address: otherAmmConfig })],
-            });
-
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool, accounts: { ammConfig: otherAmmConfig } }),
-                /ConstraintAddress|address constraint/i,
-                "ConstraintAddress",
-            );
-        });
-
-        it("fails when the vaults are not the pool's", async () => {
-            const otherPool = getPoolAddresses(Keypair.generate().publicKey);
-            const { pool, accounts: poolAccounts } = await createComptokenUsdcPoolAddedAccounts({
+        async function setupWithOtherPool() {
+            const { accounts: extraAccounts } = await createComptokenUsdcPoolAddedAccounts({
+                pool: otherPool,
                 comptokenReserve: POOL_COMPTOKEN_RESERVE,
                 usdcReserve: POOL_USDC_RESERVE,
             });
-            // a second set of vaults with the right mints, at addresses the pool state doesn't reference
-            const otherVaults = poolAccounts
-                .filter((a) => a.address.equals(pool.poolComptokenVault) || a.address.equals(pool.poolUsdcVault))
-                .map((a) => ({
-                    ...a,
-                    address: a.address.equals(pool.poolComptokenVault)
-                        ? otherPool.poolComptokenVault
-                        : otherPool.poolUsdcVault,
-                }));
-            const { program } = await setup({ comptokenBalance: 1_000_000n, extraAccounts: otherVaults });
+            return setup({ comptokenBalance: 1_000_000n, extraAccounts });
+        }
 
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool, accounts: { poolComptokenVault: otherPool.poolComptokenVault } }),
-                /ConstraintAddress|address constraint/i,
-                "ConstraintAddress",
-            );
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool, accounts: { poolUsdcVault: otherPool.poolUsdcVault } }),
-                /ConstraintAddress|address constraint/i,
-                "ConstraintAddress",
-            );
-        });
+        for (const { account, error } of [
+            { account: "poolState", error: "ConstraintAddress" },
+            { account: "poolComptokenVault", error: "InvalidVault" },
+            { account: "poolUsdcVault", error: "InvalidVault" },
+            { account: "observationState", error: "ConstraintAddress" },
+        ] as const) {
+            it(`fails when ${account} belongs to another pool`, async () => {
+                const { program, pool } = await setupWithOtherPool();
+
+                await expectAddLiquidityError(
+                    addLiquidity({ program, pool, accounts: { [account]: otherPool[account] } }),
+                    new RegExp(error),
+                    error
+                );
+            });
+        }
 
         it("fails when the vaults are swapped", async () => {
             const { program, pool } = await setup({ comptokenBalance: 1_000_000n });
@@ -468,52 +309,8 @@ describe("add_liquidity", () => {
                     pool,
                     accounts: { poolComptokenVault: pool.poolUsdcVault, poolUsdcVault: pool.poolComptokenVault },
                 }),
-                /ConstraintTokenMint|token mint constraint/i,
-                "ConstraintTokenMint",
-            );
-        });
-
-        it("fails when the pool state is not the COMP/USDC pool", async () => {
-            const otherPool = { ...getPoolAddresses(), poolState: Keypair.generate().publicKey };
-            const { program, pool } = await setup({
-                comptokenBalance: 1_000_000n,
-                extraAccounts: [await createPoolStateAddedAccount({ pool: otherPool, lpSupply: 1_000_000_000n })],
-            });
-
-            await expectAddLiquidityError(
-                (program as any).methods
-                    .addLiquidity()
-                    .accountsPartial({
-                        poolState: otherPool.poolState,
-                        lpMint: pool.lpMint,
-                        poolComptokenVault: pool.poolComptokenVault,
-                        poolUsdcVault: pool.poolUsdcVault,
-                        ammConfig: pool.ammConfig,
-                        observationState: pool.observationState,
-                    })
-                    .rpc(),
-                /ConstraintAddress|address constraint/i,
-                "ConstraintAddress",
-            );
-        });
-
-        it("fails when the usdc liquidity token account does not exist", async () => {
-            const { pool, accounts: poolAccounts } = await createComptokenUsdcPoolAddedAccounts({
-                comptokenReserve: POOL_COMPTOKEN_RESERVE,
-                usdcReserve: POOL_USDC_RESERVE,
-            });
-            const accounts = await Promise.all([
-                createGlobalDataAddedAccount(),
-                createUnstakedMintAddedAccount(),
-                createUsdcMintAddedAccount(),
-                createComptokenLiquidityTokenAccountAddedAccount({ amount: 1_000_000n }),
-            ]);
-            const { program } = await prepareTest([...accounts, ...poolAccounts]);
-
-            await expectAddLiquidityError(
-                addLiquidity({ program, pool }),
-                /AccountNotInitialized|usdc_liquidity_token_account/i,
-                "AccountNotInitialized",
+                /ConstraintTokenTokenProgram/,
+                "ConstraintTokenTokenProgram"
             );
         });
     });

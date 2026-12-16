@@ -42,9 +42,10 @@ pub const USDC_LIQUIDITY_TOKEN_ACCOUNT_SEED: &[u8] = b"liquidity_USDC";
 #[cfg(feature = "mainnet")]
 pub const USDC_MINT_ADDRESS: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
 
+// test USDC mint we control (6 decimals, SPL Token); created by scripts/createDevnetUsdcMint.ts
 #[constant]
 #[cfg(feature = "devnet")]
-pub const USDC_MINT_ADDRESS: Pubkey = pubkey!("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+pub const USDC_MINT_ADDRESS: Pubkey = pubkey!("7EusZHrzj7svNrhQ4zP4C6mPMvVgCJBXRRx2ReaoiXEC");
 
 // raydium pool PDA: [POOL_SEED] under our cp-swap fork, which only has a single pool. precomputed to avoid
 // an on-chain find_program_address; checked by `tests::comp_usdc_pool_address_matches_derivation`.

@@ -8,7 +8,11 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-comptoken = "7j8p5AoS4z1LCPaDujSae6CXLRLKNThFbK5qqniGw9Nf"
+comptoken = "EoyKBXR54GaYGcZaCs2g4Q12NJJzhkiFMuDE4TrJqd5"
+solana_world_id_program = "7UyhiPLoB6zwVZMYzEcizhDQeCF5ixQgp4sFeAyu8U1g"
+
+[programs.devnet]
+comptoken = "EoyKBXR54GaYGcZaCs2g4Q12NJJzhkiFMuDE4TrJqd5"
 solana_world_id_program = "7UyhiPLoB6zwVZMYzEcizhDQeCF5ixQgp4sFeAyu8U1g"
 
 [registry]

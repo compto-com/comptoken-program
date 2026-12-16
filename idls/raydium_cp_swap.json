@@ -28,7 +28,7 @@
                     "name": "depositor",
                     "docs": ["comptoken-program's authority, which owns the reserves being deposited"],
                     "signer": true,
-                    "address": "3pro165BHdRAcsx1ppAuXYmB7fJTFQaFn2Q7R4XuHghG"
+                    "address": "i7YMpTmANaKnvbJZfUJtsjgh6xLBVXwUdzJVwR1yLpb"
                 },
                 {
                     "name": "pool_state",
@@ -256,7 +256,8 @@
                 },
                 {
                     "name": "pool_state",
-                    "docs": ["The program's single pool"]
+                    "docs": ["The program's single pool. Mutable because the day's first swap sets the anchor prices."],
+                    "writable": true
                 },
                 {
                     "name": "input_token_account",
@@ -346,7 +347,8 @@
                 },
                 {
                     "name": "pool_state",
-                    "docs": ["The program's single pool"]
+                    "docs": ["The program's single pool. Mutable because the day's first swap sets the anchor prices."],
+                    "writable": true
                 },
                 {
                     "name": "input_token_account",
@@ -574,12 +576,12 @@
                     },
                     {
                         "name": "anchor_day",
-                        "docs": ["UTC day (days since the unix epoch) of the last deposit that set the anchor prices"],
+                        "docs": ["UTC day (days since the unix epoch) the anchor prices were set on"],
                         "type": "u64"
                     },
                     {
                         "name": "anchor_token_0_price_x32",
-                        "docs": ["TWAP as of the first deposit on `anchor_day`, Q32.32"],
+                        "docs": ["TWAP as of the first swap or deposit on `anchor_day`, Q32.32"],
                         "type": "u128"
                     },
                     {
@@ -670,7 +672,7 @@
         {
             "name": "DEPOSITOR",
             "type": "pubkey",
-            "value": "3pro165BHdRAcsx1ppAuXYmB7fJTFQaFn2Q7R4XuHghG"
+            "value": "i7YMpTmANaKnvbJZfUJtsjgh6xLBVXwUdzJVwR1yLpb"
         },
         {
             "name": "DEPOSIT_FLOOR_BPS",

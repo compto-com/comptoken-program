@@ -12,7 +12,7 @@ use instructions::*;
 use state::*;
 use utils::*;
 
-declare_id!("7j8p5AoS4z1LCPaDujSae6CXLRLKNThFbK5qqniGw9Nf");
+declare_id!("EoyKBXR54GaYGcZaCs2g4Q12NJJzhkiFMuDE4TrJqd5");
 
 #[cfg(all(feature = "mainnet", feature = "devnet"))]
 compile_error!("Features 'mainnet' and 'devnet' cannot be enabled at the same time.");
